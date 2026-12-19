@@ -1,7 +1,6 @@
-﻿namespace WeatherGatewayAPI.Service
+namespace WeatherGatewayAPI.Service;
+
+public interface IExternalService
 {
-    public interface IExternalService
-    {
-        Task<ExternalServiceResult> GetWeatherByCityAsync(string city);
-    }
+    Task<ExternalServiceResult> GetWeatherByCityAsync(string city, CancellationToken cancellationToken);
 }

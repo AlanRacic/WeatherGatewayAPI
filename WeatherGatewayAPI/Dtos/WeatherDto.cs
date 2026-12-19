@@ -1,9 +1,7 @@
-﻿namespace WeatherGatewayAPI.Dtos
+namespace WeatherGatewayAPI.Dtos;
+
+public sealed record WeatherDto(string City, string Country, double Temperature, string Description)
 {
-    public class WeatherDto
-    {
-        public string City { get; set; } = string.Empty;
-        public double Temperature { get; set; }
-        public string Description { get; set; } = string.Empty;
-    }
+    public string Unit => "°C";
+    public string Source => "Weather data provided by OpenWeather (https://openweathermap.org/)";
 }
