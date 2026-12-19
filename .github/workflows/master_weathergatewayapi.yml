@@ -7,6 +7,8 @@ on:
   push:
     branches:
       - master
+  pull_request:
+    branches: [master]
   workflow_dispatch:
 
 jobs:
@@ -26,16 +28,22 @@ jobs:
       - name: Build with dotnet
         run: dotnet build --configuration Release
 
+      - name: Run tests
+        run: dotnet run --project WeatherGatewayAPI.Tests/WeatherGatewayAPI.Tests.csproj -c Release --no-build
+
       - name: dotnet publish
-        run: dotnet publish -c Release -o "${{env.DOTNET_ROOT}}/myapp"
+        if: github.event_name != 'pull_request'
+        run: dotnet publish WeatherGatewayAPI/WeatherGatewayAPI.csproj --no-build -c Release -o "${{env.DOTNET_ROOT}}/myapp"
 
       - name: Upload artifact for deployment job
+        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v4
         with:
           name: .net-app
           path: ${{env.DOTNET_ROOT}}/myapp
 
   deploy:
+    if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
     runs-on: windows-latest
     needs: build
     permissions:
@@ -62,4 +70,3 @@ jobs:
           app-name: 'WeatherGatewayAPI'
           slot-name: 'Production'
           package: .
-          

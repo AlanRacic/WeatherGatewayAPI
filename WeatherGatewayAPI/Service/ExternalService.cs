@@ -1,93 +1,60 @@
-﻿using System.Net;
-using System.Text.Json;
-using WeatherGatewayAPI.Dtos;
 using Microsoft.Extensions.Options;
+using WeatherGatewayAPI.Dtos;
 
-namespace WeatherGatewayAPI.Service
+namespace WeatherGatewayAPI.Service;
+
+public sealed class ExternalService(HttpClient client, IOptions<ExternalWeatherApiSettings> options,
+    ILogger<ExternalService> logger) : IExternalService
 {
-    public class ExternalService : IExternalService
+    public async Task<ExternalServiceResult> GetWeatherByCityAsync(string city, CancellationToken cancellationToken)
     {
-        private readonly HttpClient _httpClient;
-        private readonly ExternalWeatherApiSettings _settings;
-        private readonly ILogger<ExternalService> _logger;
+        var query = Uri.EscapeDataString(city);
+        using var places = await SendAsync($"geo/1.0/direct?q={query}&limit=1", cancellationToken);
+        if (!places.IsSuccessStatusCode) return Failure((int)places.StatusCode);
 
-        public ExternalService(HttpClient httpClient, IOptions<ExternalWeatherApiSettings> options, ILogger<ExternalService> logger)
+        var matches = await places.Content.ReadFromJsonAsync<Location?[]>(cancellationToken);
+        if (matches is null) return Failure(502);
+        if (matches.Length == 0) return Failure(404);
+
+        var location = matches[0];
+        if (location?.Lat is not double lat || location.Lon is not double lon ||
+            lat is < -90 or > 90 || lon is < -180 or > 180 ||
+            string.IsNullOrWhiteSpace(location.Name) || string.IsNullOrWhiteSpace(location.Country))
+            return Failure(502);
+
+        var path = FormattableString.Invariant($"data/2.5/weather?lat={lat}&lon={lon}&units=metric");
+        using var response = await SendAsync(path, cancellationToken);
+        if (!response.IsSuccessStatusCode) return Failure((int)response.StatusCode);
+
+        var weather = await response.Content.ReadFromJsonAsync<ExternalWeatherResponse>(cancellationToken);
+        if (weather?.Main?.Temp is not double temperature || !double.IsFinite(temperature))
+            return Failure(502);
+
+        return new ExternalServiceResult
         {
-            _httpClient = httpClient;
-            _settings = options.Value;
-            _logger = logger;
-        }
-
-        public async Task<ExternalServiceResult> GetWeatherByCityAsync(string city)
-        {
-            if (string.IsNullOrWhiteSpace(_settings.ApiKey))
-            {
-                _logger.LogError("API key is missing from configuration.");
-
-                throw new InvalidOperationException("API key is missing from configuration.");
-            }
-
-            var encodedCity = Uri.EscapeDataString(city);
-
-            var requestUrl = $"weather?city={encodedCity}&appid={_settings.ApiKey}";
-
-            _logger.LogInformation("Calling external weather API for city: {City}", city);
-
-            using var response = await _httpClient.GetAsync(requestUrl);
-
-            _logger.LogInformation("External weather API responded with status code: {StatusCode} for city: {City}", (int)response.StatusCode, city);
-
-            if (response.StatusCode == HttpStatusCode.NotFound)
-            {
-                return new ExternalServiceResult
-                {
-                    Success = false,
-                    StatusCode = 404,
-                    ErrorMessage = "City not found in external service."
-                };
-            }
-
-            if (!response.IsSuccessStatusCode)
-            {
-                return new ExternalServiceResult
-                {
-                    Success = false,
-                    StatusCode = (int)response.StatusCode,
-                    ErrorMessage = $"External service returned status code {(int)response.StatusCode}"
-                };
-            }
-
-            var content = await response.Content.ReadAsStringAsync();
-
-            var externalWeather = JsonSerializer.Deserialize<ExternalWeatherResponse>(
-                content,
-                new JsonSerializerOptions
-                {
-                    PropertyNameCaseInsensitive = true
-                });
-
-            if (externalWeather == null)
-            {
-                _logger.LogError("Deserialization failed for city: {City}", city);
-
-                throw new InvalidOperationException("Failed to deserialize external service response.");
-            }
-
-            var weatherDto = new WeatherDto
-            {
-                City = externalWeather.Name,
-                Temperature = externalWeather.Main.Temp,
-                Description = externalWeather.Weather.FirstOrDefault()?.Description ?? "No description"
-            };
-
-            _logger.LogInformation("Successfully mapped external response to WeatherDto for city {City}", city);
-
-            return new ExternalServiceResult
-            {
-                Success = true,
-                StatusCode = (int)response.StatusCode,
-                Data = weatherDto
-            };
-        }
+            Success = true, StatusCode = 200,
+            Data = new WeatherDto(location.Name, location.Country, temperature,
+                weather.Weather?.FirstOrDefault()?.Description ?? "No description")
+        };
     }
+
+    private async Task<HttpResponseMessage> SendAsync(string path, CancellationToken ct)
+    {
+        // Keep the key and the full request URL out of application logs.
+        var key = Uri.EscapeDataString(options.Value.ApiKey);
+        var response = await client.GetAsync($"{path}&appid={key}", ct);
+        logger.LogInformation("OpenWeather returned HTTP {StatusCode}", (int)response.StatusCode);
+        return response;
+    }
+
+    private static ExternalServiceResult Failure(int status) => new()
+    {
+        StatusCode = status switch { 404 => 404, 429 => 503, _ => 502 },
+        ErrorMessage = status switch
+        {
+            404 => "City not found.",
+            429 => "Weather provider temporarily unavailable.",
+            _ => "Invalid response from the weather provider."
+        }
+    };
 }

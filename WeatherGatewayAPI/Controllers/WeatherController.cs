@@ -1,85 +1,41 @@
-﻿using Microsoft.AspNetCore.Mvc;
-using WeatherGatewayAPI.Service;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.RateLimiting;
 using WeatherGatewayAPI.Dtos;
+using WeatherGatewayAPI.Service;
 
-namespace WeatherGatewayAPI.Controllers
+namespace WeatherGatewayAPI.Controllers;
+
+[ApiController]
+[Authorize]
+[Route("api/[controller]")]
+public sealed class WeatherController(IExternalService service, DemoCache demo) : ControllerBase
 {
-    [Route("api/[controller]")]
-    [ApiController]
-    [Authorize]
-    public class WeatherController : ControllerBase
+    [HttpGet]
+    public Task<ActionResult<WeatherDto>> GetByCity([FromQuery] string city, CancellationToken ct)
+        => SearchAsync(city, ct);
+
+    [HttpPost("search")]
+    public Task<ActionResult<WeatherDto>> SearchByCity([FromBody] WeatherSearchRequest request, CancellationToken ct)
+        => SearchAsync(request.City, ct);
+
+    [AllowAnonymous]
+    [EnableRateLimiting("demo")]
+    [HttpGet("/api/demo/weather")]
+    [ProducesResponseType(StatusCodes.Status429TooManyRequests)]
+    public async Task<ActionResult<WeatherDto>> Demo(CancellationToken ct, [FromQuery] string city = "Zagreb")
+        => ToResponse(await demo.GetAsync(city, service, ct));
+
+    private async Task<ActionResult<WeatherDto>> SearchAsync(string? city, CancellationToken ct)
     {
-        private readonly IExternalService _externalService;
-        private readonly ILogger<WeatherController> _logger;
+        if (string.IsNullOrWhiteSpace(city) || city.Trim().Length > 100)
+            return Problem(statusCode: 400, title: "Enter a city name of up to 100 characters.");
+        return ToResponse(await service.GetWeatherByCityAsync(city.Trim(), ct));
+    }
 
-        public WeatherController(IExternalService externalService, ILogger<WeatherController> logger)
-        {
-            _externalService = externalService;
-            _logger = logger;
-        }
-
-        [HttpGet]
-        public async Task<IActionResult> GetByCity([FromQuery] string city) 
-        {
-            _logger.LogInformation("Received weather request. City: {City}", city);
-
-            if (string.IsNullOrWhiteSpace(city)) 
-            {
-                _logger.LogWarning("Weather request failed validation because string was missing or empty");
-                return BadRequest("City is required.");
-            }
-
-            city = city.Trim();
-
-            _logger.LogInformation("Validated weather request for city: {City}", city);
-
-            var result = await _externalService.GetWeatherByCityAsync(city);
-
-            if (result.Success)
-            {
-                _logger.LogInformation("Weather request completed successfully for city: {City}", city);
-                return Ok(result.Data); 
-            }
-
-            if (result.StatusCode == 404)
-            {
-                _logger.LogWarning("City not found in external service. City: {City}", city);
-                return NotFound(new { message = result.ErrorMessage }); 
-            }
-
-            _logger.LogError("Weather request failed for city: {City}. StatusCode: {StatusCode}. Error: {ErrorMessage}", city, result.StatusCode, result.ErrorMessage);
-            return StatusCode(502, new {message = result.ErrorMessage ?? "External service returned an error."});
-        }
-
-        [HttpPost("search")]
-        public async Task<IActionResult> SearchByCity([FromBody] WeatherSearchRequest request) 
-        {
-            if (request == null || string.IsNullOrWhiteSpace(request.City))
-            {
-                _logger.LogWarning("Weather POST request failed validation because request body or city was missing.");
-                return BadRequest(new { message = "City is required." });
-            }
-
-            var city = request.City.Trim();
-
-            _logger.LogInformation("Received weather POST request. City:{City}", city);
-
-            var result = await _externalService.GetWeatherByCityAsync(city);
-
-            if (result.Success)
-            {
-                _logger.LogInformation("Weather POST request completed successfully for city: {City}", city);
-                return Ok(result.Data);
-            }
-
-            if (result.StatusCode == 404) 
-            {
-                _logger.LogWarning("City not found in external service. City: {City}", city);
-                return NotFound(new {message = result.ErrorMessage});
-            }
-
-            return StatusCode(502, new { message = result.ErrorMessage ?? "External service returned an error."});
-        }
+    private ActionResult<WeatherDto> ToResponse(ExternalServiceResult result)
+    {
+        if (!result.Success) return Problem(statusCode: result.StatusCode, title: result.ErrorMessage);
+        return Ok(result.Data);
     }
 }

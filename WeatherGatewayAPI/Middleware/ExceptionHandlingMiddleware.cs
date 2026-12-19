@@ -1,61 +1,31 @@
-﻿using System.Net;
 using System.Text.Json;
+using Polly.CircuitBreaker;
+using Polly.Timeout;
 
-namespace WeatherGatewayAPI.Middleware
+namespace WeatherGatewayAPI.Middleware;
+
+public sealed class ExceptionHandlingMiddleware(RequestDelegate next, ILogger<ExceptionHandlingMiddleware> logger)
 {
-    public class ExceptionHandlingMiddleware
+    public async Task InvokeAsync(HttpContext context)
     {
-        private readonly RequestDelegate _next;
-        private readonly ILogger<ExceptionHandlingMiddleware> _logger;
-
-        public ExceptionHandlingMiddleware(RequestDelegate next, ILogger<ExceptionHandlingMiddleware> logger) 
+        try { await next(context); }
+        catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested)
         {
-            _next = next;
-            _logger = logger;
+            // The caller disconnected. There is no client left to receive a timeout response.
         }
-
-        public async Task InvokeAsync(HttpContext context) 
+        catch (Exception ex) when (!context.Response.HasStarted)
         {
-            try 
+            var (status, title) = ex switch
             {
-                await _next(context);
-            }
-
-            catch(TaskCanceledException ex) 
-            {
-                _logger.LogError(ex, "Request timed out.");
-
-                await HandleExceptionAsync(context, HttpStatusCode.GatewayTimeout, "The request timed out.");
-            }
-
-            catch(HttpRequestException ex) 
-            {
-                _logger.LogError(ex, "External HTTP request failed.");
-
-                await HandleExceptionAsync(context, HttpStatusCode.ServiceUnavailable, "External service is unavailable.");
-            }
-
-            catch (Exception ex) 
-            {
-                _logger.LogError(ex, "Unhandled exception occurred.");
-
-                await HandleExceptionAsync(context, HttpStatusCode.InternalServerError, "An unexpected error occurred.");
-            }
-        }
-
-        private static async Task HandleExceptionAsync(HttpContext context, HttpStatusCode statusCode, string message) 
-        {
-            context.Response.ContentType = "application/json";
-            context.Response.StatusCode = (int)statusCode;
-
-            var response = new
-            {
-                message = message
+                OperationCanceledException or TimeoutRejectedException => (504, "Weather provider timed out."),
+                HttpRequestException or BrokenCircuitException => (503, "Weather provider unavailable."),
+                JsonException or NotSupportedException => (502, "Invalid weather provider response."),
+                _ => (500, "An unexpected error occurred.")
             };
-
-            var json = JsonSerializer.Serialize(response);
-
-            await context.Response.WriteAsync(json);
+            logger.LogError("Request {TraceId} failed with {ExceptionType} (HTTP {StatusCode})",
+                context.TraceIdentifier, ex.GetType().Name, status);
+            context.Response.Clear();
+            await Results.Problem(statusCode: status, title: title).ExecuteAsync(context);
         }
     }
 }
