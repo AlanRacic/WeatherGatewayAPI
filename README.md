@@ -1,312 +1,80 @@
 # WeatherGatewayAPI
 
-### ASP.NET Core integration API with typed HttpClient, JWT authorization, structured error handling, and Azure deployment
+An ASP.NET Core Web API built with .NET 10 that turns a city name into current weather conditions. It combines two OpenWeather calls into a single JSON response and runs on Azure App Service.
 
-WeatherGatewayAPI is a **.NET 10 / ASP.NET Core Web API** that acts as a gateway between API clients and an external weather service.
+**Try the live demo** · [Zagreb](https://weathergatewayapi-a8hqgeavazg6a5c3.italynorth-01.azurewebsites.net/api/demo/weather?city=Zagreb) · [Vienna](https://weathergatewayapi-a8hqgeavazg6a5c3.italynorth-01.azurewebsites.net/api/demo/weather?city=Vienna) · [Tokyo](https://weathergatewayapi-a8hqgeavazg6a5c3.italynorth-01.azurewebsites.net/api/demo/weather?city=Tokyo)
 
-The application validates incoming requests, communicates with the external provider through a typed `HttpClient`, maps provider responses into internal DTOs, and exposes a controlled API contract to clients.
+[Swagger UI](https://weathergatewayapi-a8hqgeavazg6a5c3.italynorth-01.azurewebsites.net/swagger) · [Health check](https://weathergatewayapi-a8hqgeavazg6a5c3.italynorth-01.azurewebsites.net/health) · [GitHub Actions](https://github.com/AlanRacic/WeatherGatewayAPI/actions)
 
-The project also demonstrates **JWT Bearer authorization**, centralized exception handling, structured logging, configuration through the Options pattern, and automated deployment to **Azure App Service** with GitHub Actions.
+The demo requires no token or API key. It caches successful results for 10 minutes per city. The first request after a period of inactivity may take a few seconds.
 
----
-
-## Request Flow
-
-```text
-Client
-  ↓
-JWT Bearer authorization
-  ↓
-WeatherController
-  ↓
-IExternalService
-  ↓
-ExternalService
-  ↓
-Typed HttpClient
-  ↓
-External Weather API
-  ↓
-ExternalWeatherResponse
-  ↓
-WeatherDto
-  ↓
-API response
-```
-
-The weather endpoints are protected with `[Authorize]`.
-
-Controllers validate incoming city values and delegate external communication to `IExternalService`, keeping HTTP integration logic outside the API controller.
-
----
-
-## External API Integration
-
-External communication is implemented through `ExternalService` behind the `IExternalService` abstraction.
-
-The typed `HttpClient` is registered through dependency injection and configured with:
-
-* external API base URL
-* configurable request timeout
-* settings bound through the Options pattern
-* asynchronous HTTP communication
-
-City values are URI-encoded before being included in external requests:
-
-```csharp
-var encodedCity = Uri.EscapeDataString(city);
-```
-
-External `HttpResponseMessage` instances are disposed after each request.
-
-Provider responses are deserialized into an integration-specific model and mapped into the API response DTO:
-
-```text
-External Weather API
-        ↓
-ExternalWeatherResponse
-        ↓
-WeatherDto
-        ↓
-Client
-```
-
-This prevents the complete external provider payload from becoming part of the public API contract.
-
----
-
-## API Behavior
-
-For a successful request, the gateway returns a simplified weather response containing:
+### Example response for Zagreb
 
 ```json
 {
-  "city": "City name",
-  "temperature": 20.5,
-  "description": "Weather description"
+  "city": "Zagreb",
+  "country": "HR",
+  "temperature": 11.83,
+  "description": "few clouds",
+  "unit": "°C",
+  "source": "Weather data provided by OpenWeather (https://openweathermap.org/)"
 }
 ```
 
-The API distinguishes between client and upstream failures:
+[Weather data provided by OpenWeather](https://openweathermap.org/)
 
-* invalid or empty city input → `400 Bad Request`
-* city not found by the external provider → `404 Not Found`
-* other unsuccessful upstream responses → `502 Bad Gateway`
+## How a request works
 
-This keeps external provider failures separate from failures originating inside the gateway itself.
+1. The [controller](WeatherGatewayAPI/Controllers/WeatherController.cs) validates the city and routes public demo requests through a [per-city cache](WeatherGatewayAPI/Service/DemoCache.cs).
+2. On a cache miss, a [typed HttpClient](WeatherGatewayAPI/Service/ExternalService.cs) resolves the city through the OpenWeather Geocoding API and uses the coordinates to request current conditions in metric units.
+3. The gateway validates both responses and maps them to a compact DTO. Clients receive the same fields regardless of how the provider structures its payloads.
 
----
+## Endpoints
 
-## Authentication & Authorization
+| Method | Path | Access | Purpose |
+| --- | --- | --- | --- |
+| GET | `/api/demo/weather?city=Zagreb` | Public | Zagreb (default), Vienna or Tokyo |
+| GET | `/api/Weather?city=London` | JWT Bearer | Look up a city by name |
+| POST | `/api/Weather/search` | JWT Bearer | Send a JSON body such as `{"city":"London"}` |
+| POST | `/api/Auth/token` | Development only | Issue a local test token |
+| GET | `/health` | Public | Check application liveness without calling OpenWeather |
 
-Weather endpoints use **JWT Bearer authentication** and are protected with:
+## Handling traffic and provider failures
 
-```csharp
-[Authorize]
+- **Demo limits.** Each application instance accepts 12 demo requests per minute, shared across callers. Concurrent requests for the same city share a successful lookup. Failed responses are never cached. Authenticated searches bypass the demo cache.
+- **Retries and timeouts.** Each upstream operation has a five-second timeout by default. The [resilience pipeline](WeatherGatewayAPI/Service/WeatherResilience.cs) retries a network failure or HTTP 408, 500, 502, 503 or 504 once with jitter. It skips retries when the provider reports a quota limit.
+- **Circuit breaker.** Once at least six attempts have occurred in a 30-second window, a failure rate of 50% or more opens the circuit for 15 seconds.
+- **Error responses.** The gateway returns Problem Details for errors. A local demo limit returns 429, an invalid provider response returns 502, provider throttling or an open circuit returns 503, and a provider timeout returns 504.
+
+## Run the tests
+
+With the .NET 10 SDK installed, run these commands from the repository root. The [xUnit integration tests](WeatherGatewayAPI.Tests/GatewayTests.cs) use `WebApplicationFactory` and a simulated provider, so they require no OpenWeather credentials and consume no live quota.
+
+```shell
+dotnet build -c Release
+dotnet run --project WeatherGatewayAPI.Tests/WeatherGatewayAPI.Tests.csproj -c Release --no-build
 ```
 
-JWT validation includes:
+The tests cover JWT access, production restrictions on token issuance, coordinate mapping, concurrent demo requests, rate limits, retries and circuit breaker behavior.
 
-* issuer validation
-* audience validation
-* token lifetime validation
-* signing-key validation
+## Run locally with OpenWeather
 
-The application intentionally does **not** implement a persistent user store or a complete login system.
+1. Open `WeatherGatewayAPI.slnx` in Visual Studio. Right-click the **WeatherGatewayAPI** project and select **Manage User Secrets**.
+2. Set `ExternalWeatherApi:ApiKey` to your [OpenWeather API key](https://home.openweathermap.org/api_keys). Set `Jwt:Key` to a separate signing key generated from at least 32 cryptographically random bytes and encoded as Base64. Keep both values outside the repository.
+3. Select the **https** launch profile or run the following command from the repository root.
 
-For local testing, a short-lived development token can be generated through:
-
-```text
-POST /api/auth/token
+```shell
+dotnet run --project WeatherGatewayAPI/WeatherGatewayAPI.csproj --launch-profile https
 ```
 
-The token endpoint is available only in the **Development** environment.
+Open [local Swagger UI](https://localhost:7065/swagger/index.html). To test protected routes in Development, execute `POST /api/Auth/token`, select **Authorize** and paste only the token. Then try `GET /api/Weather` with a city of your choice.
 
-In Production / Azure App Service, development token generation is not exposed.
+## Deployment
 
----
+The [GitHub Actions workflow](.github/workflows/master_weathergatewayapi.yml) builds the solution and runs the tests on pull requests targeting `master`. A successful push build on `master` publishes the API and deploys it to Azure App Service using OpenID Connect.
 
-## Error Handling & Logging
-
-A custom exception-handling middleware centralizes unexpected failures and returns consistent JSON error responses.
-
-The application handles integration-related failures including external HTTP communication errors and request timeouts separately from other unhandled exceptions.
-
-Structured logging with `ILogger` records events such as:
-
-* incoming weather requests
-* input validation
-* external API calls
-* upstream HTTP status codes
-* response mapping
-* not-found results
-* external-service failures
-
-Parameterized log messages preserve structured values such as city names and HTTP status codes.
-
----
-
-## Configuration & Secrets
-
-Non-sensitive configuration is stored in `appsettings.json`, including values such as:
-
-* external API base URL
-* request timeout
-* JWT issuer
-* JWT audience
-
-Sensitive configuration is kept outside source control:
-
-```text
-ExternalWeatherApi:ApiKey
-Jwt:Key
-```
-
-### Local Development
-
-The project uses **ASP.NET Core User Secrets** for local sensitive values.
-
-In Visual Studio:
-
-```text
-Right-click WeatherGatewayAPI
-→ Manage User Secrets
-```
-
-Example:
-
-```json
-{
-  "ExternalWeatherApi": {
-    "ApiKey": "your-local-api-key"
-  },
-  "Jwt": {
-    "Key": "your-strong-local-signing-key"
-  }
-}
-```
-
-Real API keys and signing keys should never be committed to the repository.
-
-### Azure App Service
-
-Production secrets are supplied through **Azure App Service environment variables / application settings**.
-
-For hierarchical ASP.NET Core configuration, Azure uses double underscores:
-
-```text
-ExternalWeatherApi__ApiKey
-Jwt__Key
-```
-
-This allows committed configuration files to remain free of deployment credentials.
-
----
-
-## Running Locally
-
-### Prerequisites
-
-* .NET 10 SDK
-* valid external weather API key
-* configured local JWT signing key
-
-Restore dependencies:
-
-```bash
-dotnet restore
-```
-
-Run the application:
-
-```bash
-dotnet run --project WeatherGatewayAPI/WeatherGatewayAPI.csproj
-```
-
-In Development, Swagger / OpenAPI can be used to inspect the API and obtain a development JWT for testing protected endpoints.
-
----
-
-## CI/CD & Azure Deployment
-
-The application is deployed to **Azure App Service** through GitHub Actions.
-
-```text
-Push to master
-      ↓
-GitHub Actions
-      ↓
-Restore & Build
-      ↓
-dotnet publish
-      ↓
-Deployment artifact
-      ↓
-OIDC authentication
-      ↓
-Azure App Service
-```
-
-The workflow separates build and deployment responsibilities and:
-
-* restores and builds the .NET application
-* publishes the application in Release configuration
-* transfers the publish output as a deployment artifact
-* authenticates to Azure using federated OIDC credentials
-* deploys the artifact to Azure App Service
-
-Azure authentication therefore does not require a deployment password to be stored in the repository.
-
-### Live Azure Deployment
-
-Swagger / OpenAPI documentation is available at:
-
-[WeatherGatewayAPI on Azure App Service](https://weathergatewayapi-a8hqgeavazg6a5c3.italynorth-01.azurewebsites.net/swagger)
-
-The production API remains protected by JWT authorization; the Development-only token endpoint is not exposed in Azure.
-
----
-
-## Technology Stack
-
-**Backend**
-C# · .NET 10 · ASP.NET Core Web API · REST
-
-**Integration**
-Typed HttpClient · JSON · DTO Mapping · Options Pattern
-
-**Security**
-JWT Bearer Authentication · Authorization · User Secrets
-
-**Diagnostics**
-Structured Logging · Custom Exception Middleware
-
-**API Documentation**
-Swagger · OpenAPI
-
-**Cloud & Delivery**
-GitHub Actions · CI/CD · OIDC · Azure App Service
-
----
-
-## Design Scope
-
-WeatherGatewayAPI is intentionally designed as a **focused external-service gateway**, rather than a complete identity or distributed integration platform.
-
-Key implementation choices include:
-
-* integration with one external weather provider;
-* typed `HttpClient` communication with a configurable timeout;
-* DTO mapping between external and internal contracts;
-* JWT-protected endpoints without a persistent user store;
-* Development-only token generation for local authorization testing;
-* centralized exception handling and structured logging;
-* automated Azure App Service deployment through GitHub Actions.
-
-A larger production integration platform could extend these areas with retry and circuit-breaker policies, caching, persistent identity, rate limiting, richer observability, integration testing, and multiple external providers.
-
----
+Azure App Service supplies `ExternalWeatherApi__ApiKey` and `Jwt__Key` through application settings. The [startup configuration](WeatherGatewayAPI/Program.cs) validates the provider and JWT settings before accepting requests.
 
 ## License
 
-This project is licensed under the [MIT License](LICENSE).
+[MIT](LICENSE)
